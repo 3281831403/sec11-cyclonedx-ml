@@ -68,9 +68,7 @@ def profile(policy=DEFAULT_POLICY):
 
 def bom_ref(value):
     """Check one component reference against the local identifier form."""
-    if not isinstance(value, str):
-        raise ValueError(ERROR)
-    if not 2 <= len(value) <= MAX_REF:
+    if not isinstance(value, str) or not REF_PATTERN.fullmatch(value):
         raise ValueError(ERROR)
     return value
 
@@ -120,6 +118,8 @@ def parse_bom(document):
         if not allowed <= set(item) <= allowed | {"modelCard", "licenses"}:
             raise ValueError(ERROR)
         ident = bom_ref(item["bom-ref"])
+        if ident in refs:
+            raise ValueError(ERROR)
         refs.add(ident)
         if item["type"] not in COMPONENT_TYPES:
             raise ValueError(ERROR)
@@ -176,6 +176,8 @@ def parse_bom(document):
         if not isinstance(item, dict) or set(item) != {"ref", "dependsOn"}:
             raise ValueError(ERROR)
         ident = bom_ref(item["ref"])
+        if ident in entry_refs:
+            raise ValueError(ERROR)
         entry_refs.add(ident)
         targets = item["dependsOn"]
         if not isinstance(targets, list) or len(targets) > MAX_DEPENDENCIES:
@@ -204,6 +206,8 @@ def link_dependencies(parsed):
         if entry["ref"] not in known:
             raise ValueError(ERROR)
         for target in entry["dependsOn"]:
+            if target not in known or target == entry["ref"]:
+                raise ValueError(ERROR)
             graph[entry["ref"]].append(target)
     state = dict(parsed)
     state["graph"] = {key: sorted(value) for key, value in graph.items()}
@@ -221,16 +225,22 @@ def classify_models(linked):
     datasets = {
         ref for ref, item in components.items() if item["type"] == DATASET
     }
+    graph = linked["graph"]
     models = []
     used = set()
     for ref, item in components.items():
         card = item.get("modelCard")
         if item["type"] == MODEL:
             if card is None:
-                card = {"datasets": [], "metrics": []}
-            models.append(ref)
+                raise ValueError(ERROR)
             for dataset in card["datasets"]:
+                if dataset not in datasets or dataset not in graph[ref]:
+                    raise ValueError(ERROR)
                 used.add(dataset)
+            for metric in card["metrics"]:
+                if not 0 <= metric["value"] <= 1:
+                    raise ValueError(ERROR)
+            models.append(ref)
         elif card is not None:
             raise ValueError(ERROR)
     state = dict(linked)
@@ -253,7 +263,7 @@ def evaluate_policy(classified, policy=DEFAULT_POLICY):
     for item in classified["components"]:
         licences = item.get("licenses", [])
         if item["type"] == MODEL:
-            if False:
+            if not licences:
                 denied.append(item["bom-ref"])
                 continue
             for licence in licences:
@@ -264,6 +274,12 @@ def evaluate_policy(classified, policy=DEFAULT_POLICY):
             if not licences:
                 denied.append(item["bom-ref"])
                 continue
+            for licence in licences:
+                if licence not in DATASET_LICENSES:
+                    if policy == "strict":
+                        denied.append(item["bom-ref"])
+                        break
+                    unknown.append(item["bom-ref"])
     if denied:
         raise ValueError(ERROR)
     state = dict(classified)
